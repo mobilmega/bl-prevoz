@@ -227,6 +227,98 @@ h2{font-size:20px;margin:2px 0 4px}h3{font-size:13px;text-transform:uppercase;le
 </div>
 <script id="app-main" type="text/plain">
 const D=window.__D;
+/* ---------- STRUKTURNE IZMJENE (stanice, stajališta, trase, pravci) – primjenjuju se na podatke pri svakom pokretanju ---------- */
+const STRUKT=(function(D){
+  const rep={n:0,greske:[]};let E={};try{E=JSON.parse(localStorage.getItem('bl_izmjene')||'{}')||{}}catch(e){E={}}
+  let ST=D.stations,PL=D.plat;const P=D.pats,T=D.trips,R=D.routes;
+  const dst=(a,b,c,d)=>Math.hypot((b-d)*111320*Math.cos(a*Math.PI/180),(a-c)*110540);
+  ST.forEach(s=>{if(s[4]==null)s[4]=PL[s[3][0]][3].split('-')[0]});
+  const orig={pats:P.map(p=>p.s.map(i=>PL[i][3])),hs:P.map(p=>p.hs?[...p.hs]:null),h:P.map(p=>p.h),st:{}};
+  PL.forEach(x=>{orig.st[x[3]]=ST[x[2]][4]});
+  const L=Object.values(E).filter(e=>e&&typeof e==='object');
+  const tord={stanica:0,stajaliste:1,linija:2};const ok=e=>(e.vrijeme||'')+'|'+(tord[e.tip]??3);
+  L.sort((a,b)=>ok(a)<ok(b)?-1:ok(a)>ok(b)?1:0);
+  const sid=id=>ST.findIndex(s=>s[4]===id);let PID=null;const pidx=()=>{PID={};PL.forEach((x,i)=>PID[x[3]]=i)};pidx();
+  const err=t=>rep.greske.push(t);
+  /* 1. nove stanice i nova stajališta */
+  L.forEach(e=>{if(e.tip==='stanica'&&e.status==='novo'&&sid(e.id)<0&&e.lat!=null)ST.push([e.naziv||'Nova stanica',e.lat,e.lon,[],e.id])});
+  L.forEach(e=>{if(e.tip!=='stajaliste'||e.status!=='novo'||PID[e.id]!=null)return;const si=sid(e.stanica_id);if(si<0){err('Novo stajalište '+e.id+': stanica ne postoji');return}
+    PL.push([e.lat,e.lon,si,e.id,e.naziv||ST[si][0]]);PID[e.id]=PL.length-1;ST[si][3].push(PL.length-1);rep.n++});
+  /* 2. stajalište premješteno u drugu stanicu */
+  L.forEach(e=>{if(e.tip!=='stajaliste'||!e.stanica_nova||e.status==='obrisano')return;const i=PID[e.id],si=sid(e.stanica_nova);if(i==null||si<0){err('Premještanje '+e.id+' nije uspjelo');return}
+    const o=PL[i][2];if(o===si)return;ST[o][3]=ST[o][3].filter(x=>x!==i);ST[si][3].push(i);PL[i][2]=si;rep.n++});
+  /* pomoćno: promjena redoslijeda stanica jedne trase uz očuvanje polazaka */
+  const pd=(i,j)=>dst(PL[i][0],PL[i][1],PL[j][0],PL[j][1]);const touched=new Set();
+  function setStops(pi,ns){const p=P[pi],os=p.s,n=os.length,m=ns.length;if(m<2){err(R[p.r][0]+': trasa mora imati bar 2 stanice');return false}
+    if(JSON.stringify(os)===JSON.stringify(ns))return true;
+    const dp=[];for(let a=0;a<=n;a++)dp.push(new Int16Array(m+1));
+    for(let a=n-1;a>=0;a--)for(let b=m-1;b>=0;b--)dp[a][b]=os[a]===ns[b]?dp[a+1][b+1]+1:Math.max(dp[a+1][b],dp[a][b+1]);
+    const o2n=new Array(n).fill(-1),n2o=new Array(m).fill(-1);{let a=0,b=0;while(a<n&&b<m){if(os[a]===ns[b]){o2n[a]=b;n2o[b]=a;a++;b++}else if(dp[a+1][b]>=dp[a][b+1])a++;else b++}}
+    let tl=0;for(let a=1;a<n;a++)tl+=pd(os[a-1],os[a]);const tt=p.o[n-1]-p.o[0];const sp=tt>0&&tl>0?tl/tt:300;
+    const cum=[0];for(let b=1;b<m;b++)cum.push(cum[b-1]+pd(ns[b-1],ns[b]));
+    const kept=[];for(let b=0;b<m;b++)if(n2o[b]>=0)kept.push(b);
+    const no=new Array(m),npi=new Array(m),nhs=new Array(m).fill(null);
+    kept.forEach(b=>{no[b]=p.o[n2o[b]];npi[b]=p.pi[n2o[b]];if(p.hs)nhs[b]=p.hs[n2o[b]]});
+    if(!kept.length){for(let b=0;b<m;b++)no[b]=cum[b]/sp}
+    else for(let b=0;b<m;b++){if(n2o[b]>=0)continue;let pv=-1,nx=-1;for(const k of kept){if(k<b)pv=k;else if(k>b&&nx<0)nx=k}
+      if(pv>=0&&nx>=0){const f=(cum[b]-cum[pv])/Math.max(1,cum[nx]-cum[pv]);no[b]=no[pv]+f*(no[nx]-no[pv])}
+      else if(pv>=0)no[b]=no[pv]+(cum[b]-cum[pv])/sp;else no[b]=no[nx]-(cum[nx]-cum[b])/sp;
+      if(p.hs)nhs[b]=pv>=0?nhs[pv]:null}
+    for(let b=1;b<m;b++)if(no[b]<no[b-1])no[b]=no[b-1];
+    const base=no[0];for(let b=0;b<m;b++)no[b]=Math.round((no[b]-base)*10)/10;
+    /* položaj na liniji karte */
+    for(let b=0;b<m;b++){if(npi[b]!=null)continue;let lo=0,hi=p.p.length-1;for(let k=b-1;k>=0;k--)if(npi[k]!=null){lo=npi[k];break}for(let k=b+1;k<m;k++)if(n2o[k]>=0){hi=p.pi[n2o[k]];break}
+      let bi=lo,bd=1e18;for(let i=lo;i<=Math.max(lo,hi);i++){const d=dst(p.p[i][0],p.p[i][1],PL[ns[b]][0],PL[ns[b]][1]);if(d<bd){bd=d;bi=i}}npi[b]=bi}
+    for(let b=1;b<m;b++)if(npi[b]<npi[b-1])npi[b]=npi[b-1];npi[0]=Math.min(npi[0],npi[m-1]);
+    /* polasci */
+    const oldo=p.o;T.forEach(t=>{if(t[0]!==pi)return;const a=t[3],b=t[4];let anc=-1,lk=-1;for(let x=a;x<=b;x++)if(o2n[x]>=0){anc=x;break}for(let x=b;x>=a;x--)if(o2n[x]>=0){lk=x;break}
+      if(anc<0||lk<0){t.__del=1;return}const tAnc=t[6]?t[6][anc]:t[2]+oldo[anc]-oldo[a];
+      const na=a===0?0:o2n[anc],nb=b===n-1?m-1:o2n[lk];if(nb<=na){t.__del=1;return}
+      if(t[6]){const ot=t[6],nt=new Array(m).fill(null);let last=null;for(let k=0;k<m;k++){if(n2o[k]>=0&&ot[n2o[k]]!=null){nt[k]=ot[n2o[k]];last=k}}
+        for(let k=0;k<m;k++){if(nt[k]!=null)continue;let pv=-1;for(let j=k-1;j>=0;j--)if(nt[j]!=null&&n2o[j]>=0){pv=j;break}
+          if(pv>=0)nt[k]=nt[pv]+no[k]-no[pv];else{let nx=-1;for(let j=k+1;j<m;j++)if(nt[j]!=null){nx=j;break}nt[k]=nx>=0?nt[nx]-(no[nx]-no[k]):tAnc}}t[6]=nt}
+      t[2]=tAnc+no[na]-no[o2n[anc]];t[3]=na;t[4]=nb});
+    if(p.wp){const w=p.wp.map(k=>o2n[k]).filter(k=>k>=0);if(w[0]!==0)w.unshift(0);if(w[w.length-1]!==m-1)w.push(m-1);p.wp=w;p.road=false}
+    const lastOld=os[n-1],lastNew=ns[m-1];if(lastOld!==lastNew&&p.h===ST[PL[lastOld][2]][0])p.h=ST[PL[lastNew][2]][0];
+    p.s=ns;p.o=no;p.pi=npi;if(p.hs||nhs.some(x=>x))p.hs=nhs;touched.add(pi);rep.n++;return true}
+  const dirOf=p=>p.d||p.h;
+  function bestIns(p,q){const s=p.s;let best=-1,bc=1e18;for(let k=0;k<=s.length;k++){const a=k>0?s[k-1]:null,b=k<s.length?s[k]:null;
+    const c=a!=null&&b!=null?pd(a,q)+pd(q,b)-pd(a,b):pd(a!=null?a:b,q)*1.6;if(c<bc){bc=c;best=k}}return[best,bc]}
+  const lk=x=>x.kod+'|'+x.smjer;
+  /* 3. obrisana stajališta i linije po stajalištu */
+  const del=new Set();
+  L.forEach(e=>{if(e.tip!=='stajaliste')return;const i=PID[e.id];if(i==null){if(e.status!=='obrisano')err('Stajalište '+e.id+' ne postoji');return}
+    if(e.status==='obrisano'){del.add(i);P.forEach((p,pi)=>{if(p.s.includes(i))setStops(pi,p.s.filter(x=>x!==i))});return}
+    if(!e.linije)return;const pr=new Map((e.linije_prije||[]).map(x=>[lk(x),x])),nw=new Map(e.linije.map(x=>[lk(x),x]));
+    pr.forEach((x,k)=>{if(nw.has(k))return;P.forEach((p,pi)=>{if(R[p.r][6]===x.kod&&dirOf(p)===x.smjer&&p.s.includes(i))setStops(pi,p.s.filter(y=>y!==i))})});
+    nw.forEach((x,k)=>{const ps=P.map((p,pi)=>pi).filter(pi=>R[P[pi].r][6]===x.kod&&dirOf(P[pi])===x.smjer);if(!ps.length){err(x.linija+': smjer ne postoji');return}
+      const need=ps.filter(pi=>!P[pi].s.includes(i));if(need.length===ps.length){const c=need.map(pi=>[pi,...bestIns(P[pi],i)]);const near=c.filter(z=>z[2]<350);
+        (near.length?near:[c.sort((u,v)=>u[2]-v[2])[0]]).forEach(([pi,pos])=>{const s=[...P[pi].s];s.splice(pos,0,i);setStops(pi,s)})}
+      const nat=(x.natpis||'').trim();if(nat&&nat!==x.smjer_naziv)ps.forEach(pi=>{const p=P[pi];const k=p.s.indexOf(i);if(k<0)return;if(!p.hs)p.hs=new Array(p.s.length).fill(null);p.hs[k]=nat;rep.n++})})});
+  /* 4. izmjene trasa i pravca u uređivanju linije */
+  L.forEach(e=>{if(e.tip!=='linija'||!e.varijante)return;Object.entries(e.varijante).forEach(([key,v])=>{const [d,vn]=key.split('|');
+    const ps=P.map((p,pi)=>pi).filter(pi=>R[P[pi].r][6]===e.id&&(P[pi].d||'')===d&&(P[pi].v||'')===vn);if(!ps.length){err(e.id+': varijanta '+key+' ne postoji');return}
+    if(v.stajalista&&JSON.stringify(v.stajalista)!==JSON.stringify(v.stajalista_prije)){const ids=v.stajalista.map(id=>PID[id]);const miss=v.stajalista.filter((id,k)=>ids[k]==null||del.has(ids[k]));
+      if(miss.length)err(e.id+': nepoznata stajališta '+miss.join(', '));const ns=ids.filter(x=>x!=null&&!del.has(x));
+      const same=ps.filter(pi=>JSON.stringify(orig.pats[pi])===JSON.stringify(v.stajalista_prije));(same.length?same:[ps[0]]).forEach(pi=>setStops(pi,ns))}
+    if(v.pravac&&v.pravac.trim()){ps.forEach(pi=>{const p=P[pi];p.h=v.pravac.trim();p.hs=new Array(p.s.length).fill(p.h)});rep.n++}})});
+  /* dijelovi trase sa novim stanicama – linija na karti se preračunava po ulicama */
+  touched.forEach(pi=>{const p=P[pi];if(p.wp)return;const os=orig.pats[pi],ns=p.s.map(i=>PL[i][3]),n=os.length,m=ns.length;
+    const dp=[];for(let a=0;a<=n;a++)dp.push(new Int16Array(m+1));for(let a=n-1;a>=0;a--)for(let b=m-1;b>=0;b--)dp[a][b]=os[a]===ns[b]?dp[a+1][b+1]+1:Math.max(dp[a+1][b],dp[a][b+1]);
+    const kp=new Array(m).fill(false);{let a=0,b=0;while(a<n&&b<m){if(os[a]===ns[b]){kp[b]=true;a++;b++}else if(dp[a+1][b]>=dp[a][b+1])a++;else b++}}
+    const sg=[];let st=-1;for(let b=0;b<m;b++){if(!kp[b]){if(st<0)st=Math.max(0,b-1)}else if(st>=0){sg.push([st,b]);st=-1}}if(st>=0)sg.push([st,m-1]);if(sg.length)p.seg=sg});
+  /* 5. sažimanje: bez obrisanih stajališta i praznih stanica */
+  for(let i=T.length-1;i>=0;i--)if(T[i].__del)T.splice(i,1);
+  if(del.size){const map=new Array(PL.length).fill(-1);const NP=[];PL.forEach((x,i)=>{if(!del.has(i)){map[i]=NP.length;NP.push(x)}});
+    P.forEach(p=>{p.s=p.s.map(i=>map[i])});ST.forEach(s=>{s[3]=s[3].map(i=>map[i]).filter(i=>i>=0)});
+    D.fp=D.fp.filter(([a,b])=>map[a]>=0&&map[b]>=0).map(([a,b,w])=>[map[a],map[b],w]);PL=NP}
+  {const smap=new Array(ST.length).fill(-1),NS=[];ST.forEach((s,i)=>{if(s[3].length){smap[i]=NS.length;NS.push(s)}});PL.forEach(x=>{x[2]=smap[x[2]]});ST=NS}
+  /* pješačke veze za nova stajališta */
+  const nov=PL.map((x,i)=>i).filter(i=>/^NOVO-/.test(PL[i][3]));nov.forEach(i=>{PL.forEach((y,j)=>{if(i===j)return;const d=dst(PL[i][0],PL[i][1],y[0],y[1]);if(d<=400)D.fp.push([i,j,Math.round(d/64*10)/10])})});
+  /* stanica bez vlastite pozicije (nova) – sredina stajališta */
+  D.stations=ST;D.plat=PL;
+  return{rep,orig,touched}})(D);
+
 const $=s=>document.querySelector(s),el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e};
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt=m=>{m=Math.round(m);return String(Math.floor(m/60)%24).padStart(2,'0')+':'+String(m%60).padStart(2,'0')};
@@ -244,6 +336,7 @@ let nowD=new Date();const nowM=()=>{const d=new Date();return d.getHours()*60+d.
 /* ---------- linije po stanici ---------- */
 const stRoutes=ST.map(()=>new Set());
 P.forEach(p=>p.s.forEach(pl=>stRoutes[PL[pl][2]].add(p.r)));
+const natR=(a,b)=>String(R[a][0]).localeCompare(String(R[b][0]),'sr',{numeric:true});
 const stColor=si=>{const rs=[...stRoutes[si]];if(rs.length<2)return R[rs[0]]?R[rs[0]][1]:'#888';const n=rs.length;return 'conic-gradient('+rs.map((r,i)=>`${R[r][1]} ${i*360/n}deg ${(i+1)*360/n}deg`).join(',')+')'};
 /* ---------- karta (MapLibre + OpenFreeMap) ---------- */
 function toast(t,ms=3500){document.querySelectorAll('.toast').forEach(x=>x.remove());const e=el('div','toast',esc(t));document.body.appendChild(e);setTimeout(()=>e.remove(),ms)}
@@ -345,7 +438,7 @@ function rrList(){const L=getRR();if(!L.length)return null;const w=el('div','rr'
 function favBtn(i){const b=el('button','favb'+(isFav(i)?' on':''),isFav(i)?'★':'☆');b.title='Omiljena stanica';b.onclick=e=>{e.stopPropagation();const on=toggleFav(i);b.textContent=on?'★':'☆';b.classList.toggle('on',on);toast(on?'Dodano u omiljene':'Uklonjeno iz omiljenih')};return b}
 function stRow(i,sub){const it=el('div','it');const d=el('span','dot');d.style.background=stColor(i);it.appendChild(d);
   const t=el('div','');t.style.flex='1';t.innerHTML=`<div style="font-weight:600">${esc(ST[i][0])}</div>`+(sub?`<div class="hint" style="padding:0">${sub}</div>`:'');it.appendChild(t);
-  const bs=el('div','badges');[...stRoutes[i]].sort((a,b)=>a-b).slice(0,5).forEach(r=>bs.insertAdjacentHTML('beforeend',badge(r)));it.appendChild(bs);it.appendChild(favBtn(i));
+  const bs=el('div','badges');[...stRoutes[i]].sort(natR).forEach(r=>bs.insertAdjacentHTML('beforeend',badge(r)));it.appendChild(bs);it.appendChild(favBtn(i));
   it.onclick=()=>openStation(i);return it}
 function nextDepsGrouped(si,n){const now=new Date(),nm=now.getHours()*60+now.getMinutes();const deps=stationDeps(si,now.getDay()).filter(d=>d.time>=nm-0.5);
   const seen=new Set(),o=[];for(const d of deps){const k=d.r+'|'+d.h;if(seen.has(k))continue;seen.add(k);o.push(d);if(o.length>=n)break}return{o,nm}}
@@ -353,7 +446,9 @@ function nextDepsGrouped(si,n){const now=new Date(),nm=now.getHours()*60+now.get
 const PLID={};PL.forEach((x,i)=>PLID[x[3]]=i);
 const ORIG=PL.map(x=>({naziv:x[4],lat:x[0],lon:x[1]})),ORIGST=ST.map(x=>[x[0],x[1],x[2]]);
 let EDM={};try{EDM=JSON.parse(localStorage.getItem('bl_izmjene')||'{}')||{}}catch(e){EDM={}}
-const edSave=()=>{try{localStorage.setItem('bl_izmjene',JSON.stringify(EDM))}catch(e){toast('Preglednik ne dozvoljava čuvanje – izvezi fajl odmah')}dbPushSoon()};
+const edSave=noPush=>{try{localStorage.setItem('bl_izmjene',JSON.stringify(EDM))}catch(e){toast('Preglednik ne dozvoljava čuvanje – izvezi fajl odmah')}if(!noPush)dbPushSoon()};
+async function saveReload(ro){edSave(true);try{sessionStorage.setItem('bl_reopen',JSON.stringify(ro||{}))}catch(e){}clearTimeout(dbT);
+  if(SES){toast('Sačuvano – šaljem u bazu…',9000);try{await dbPush(false)}catch(e){}}location.reload()}
 /* ---------- PRIVATNA BAZA (Supabase) – samo vlasnik može čitati i pisati ---------- */
 const izmj=n=>n+' '+(n%10>=2&&n%10<=4&&(n%100<12||n%100>14)?'izmjene':'izmjena');
 const DB={url:'https://tejvawarpalashgcpiwd.supabase.co',key:'sb_publishable_vLsAbKIzS3FiahvaMssaVg_Iuwrihz6'};
@@ -392,7 +487,7 @@ function dbBox(b){b.innerHTML='';const n=dbPending().length;b.appendChild(el('di
     try{const r=await fn(em,pw);if(r==='potvrda'){DBST.err='';toast('Nalog napravljen. Otvori email od Supabase-a i klikni link za potvrdu, pa se prijavi ovdje.',8000)}}catch(e){DBST.err=/Invalid login/i.test(e.message)?'Pogrešan email ili lozinka':/not confirmed/i.test(e.message)?'Email još nije potvrđen – klikni link u emailu od Supabase-a':e.message==='Failed to fetch'?'Nema veze sa bazom':e.message}dbBox(b)};
   f.onsubmit=ev=>{ev.preventDefault();go(dbLogin)};f.querySelector('#db-signup').onclick=()=>go(dbSignup);b.appendChild(f)}
 
-const stKey=si=>'st:'+PL[ST[si][3][0]][3].split('-')[0];
+const stKey=si=>'st:'+ST[si][4];
 function edApply(){PL.forEach((x,i)=>{x[0]=ORIG[i].lat;x[1]=ORIG[i].lon;x[4]=ORIG[i].naziv});ST.forEach((x,i)=>{x[0]=ORIGST[i][0];x[1]=ORIGST[i][1];x[2]=ORIGST[i][2]});
   Object.values(EDM).forEach(e=>{if(e.tip==='stanica')return;const i=PLID[e.id];if(i==null)return;if(e.lat!=null){PL[i][0]=e.lat;PL[i][1]=e.lon}if(e.naziv)PL[i][4]=e.naziv});
   ST.forEach((x,si)=>{const e=EDM[stKey(si)];if(!e)return;if(e.lat!=null){x[1]=e.lat;x[2]=e.lon}if(e.naziv)x[0]=e.naziv});
@@ -406,7 +501,9 @@ let EDPINS=[];function clearEdPins(){EDPINS.forEach(m=>m.remove());EDPINS=[]}
 const lkey=x=>x.kod+'|'+x.smjer;
 const normL=a=>JSON.stringify((a||[]).map(x=>[x.kod,x.smjer,(x.natpis||'').trim()]).sort());
 function edSummary(e){const o=[];
-  if(e.tip==='linija'){if(e.naziv)o.push('✎ naziv „'+e.naziv+'“');if(e.broj)o.push('# broj '+e.broj);if(e.boja)o.push('🎨 boja '+e.boja);Object.entries(e.varijante||{}).forEach(([k,v])=>{const a=v.stajalista.filter(x=>!v.stajalista_prije.includes(x)).length,b=v.stajalista_prije.filter(x=>!v.stajalista.includes(x)).length;o.push('🛣 trasa '+(v.smjer==='in'?'B':'A')+(v.varijanta!=='osnovna'?' ('+v.varijanta+')':'')+': '+(a?'+'+a+' ':'')+(b?'−'+b+' ':'')+(!a&&!b?'redoslijed':'').trim())});return o}
+  if(e.tip==='linija'){if(e.naziv)o.push('✎ naziv „'+e.naziv+'“');if(e.broj)o.push('# broj '+e.broj);if(e.boja)o.push('🎨 boja '+e.boja);Object.entries(e.varijante||{}).forEach(([k,v])=>{const a=v.stajalista.filter(x=>!v.stajalista_prije.includes(x)).length,b=v.stajalista_prije.filter(x=>!v.stajalista.includes(x)).length;const sch=JSON.stringify(v.stajalista)!==JSON.stringify(v.stajalista_prije);if(sch)o.push('🛣 trasa '+(v.smjer==='in'?'B':'A')+(v.varijanta!=='osnovna'?' ('+v.varijanta+')':'')+': '+(a?'+'+a+' ':'')+(b?'−'+b+' ':'')+(!a&&!b?'redoslijed':'').trim());if(v.pravac)o.push('→ pravac „'+v.pravac+'“')});return o}
+  if(e.tip==='stanica'&&e.status==='novo'){o.push('➕ nova stanica „'+e.naziv+'“');if(e.napomena)o.push('💬 '+e.napomena);return o}
+  if(e.stanica_nova){const t=ST.find(x=>x[4]===e.stanica_nova);o.push('↪ premješteno u stanicu '+(t?t[0]:e.stanica_nova))}
   if(e.tip==='stanica'){if(e.lat!=null){const d=Math.round(dist(e.staro.lat,e.staro.lon,e.lat,e.lon));o.push('🔵 ikona stanice pomjerena '+d+' m')}if(e.naziv)o.push('✎ „'+e.naziv+'“');if(e.napomena)o.push('💬 '+e.napomena);return o}
   if(e.status==='novo'){o.push('➕ novo stajalište');(e.linije||[]).forEach(x=>o.push('+ '+x.linija+' → '+(x.natpis||x.smjer_naziv)));return o}
   if(e.status==='obrisano'){o.push('🗑 stajalište obrisano');return o}
@@ -417,6 +514,9 @@ function edSummary(e){const o=[];
     pr.forEach((x,k)=>{if(!sd.has(k))o.push('− '+x.linija+' → '+(x.natpis||x.smjer_naziv))})}
   (e.dodaj||[]).forEach(a=>o.push('+ '+a.linija+' → '+a.prema));(e.ukloni||[]).forEach(a=>o.push('− '+a.linija+' → '+a.prema));if(e.napomena)o.push('💬 '+e.napomena);return o}
 const hsAt=(pi,x)=>{for(const p of P){if(p.r===x.r&&(p.d||p.h)===x.d&&p.hs){const k=p.s.indexOf(pi);if(k>=0&&p.hs[k])return p.hs[k]}}return [...x.h].join(' / ')};
+const quayLinesOrig=id=>{const m=new Map();STRUKT.orig.pats.forEach((ids,pi)=>{const k=ids.indexOf(id);if(k<0)return;const p=P[pi],d=p.d||STRUKT.orig.h[pi],kod=R[p.r][6],key=kod+'|'+d;if(m.has(key))return;
+  const sn=[...new Set(P.filter((q,j)=>q.r===p.r&&(q.d||STRUKT.orig.h[j])===d).map((q,j)=>STRUKT.orig.h[P.indexOf(q)]))].join(' / ');const hs=STRUKT.orig.hs[pi];
+  m.set(key,{kod,linija:R0[p.r]?R0[p.r][0]:R[p.r][0],smjer:d,direction_id:d==='in'?1:0,smjer_naziv:sn,natpis:(hs&&hs[k])||sn})});return [...m.values()]};
 const quayLinesNow=pi=>patDirs(pi).map(x=>({kod:R[x.r][6],linija:R[x.r][0],smjer:x.d,direction_id:x.d==='in'?1:0,smjer_naziv:[...x.h].join(' / '),natpis:hsAt(pi,x)}));
 const quayDir=i=>{const ds=patDirs(i);const h=[...new Set(ds.flatMap(x=>[...x.h]))];return h.length?'→ '+h.slice(0,2).join(' / ')+(h.length>2?' …':''):'bez linija'};
 const routeIdx=kod=>R.findIndex(r=>r[6]===kod);
@@ -425,14 +525,17 @@ function edView(si){setTab('st');selSt=si;clearLines();clearEdPins();
   const v=$('#vst');v.innerHTML='';const p=el('div','pad edv');v.appendChild(p);
   const bk=el('button','back','‹ Odustani');bk.onclick=()=>{clearEdPins();drawStations();openStation(si)};p.appendChild(bk);
   p.appendChild(el('h2','','Uredi stanicu'));
-  p.appendChild(el('div','hint','Povuci plavu ikonu stanice i tačke stajališta tačno na mjesto. Za svako stajalište podesi koje linije tu staju, u kom smjeru i šta piše kao pravac.'));
+  p.appendChild(el('div','hint','Povuci plavu ikonu stanice i tačke stajališta tačno na mjesto. Za svako stajalište podesi koje linije tu staju, u kom smjeru i šta piše kao pravac. ↪ premješta stajalište u drugu (ili novu) stanicu. Izmjene se odmah primijene na polaske i planer i sačuvaju u bazi.'));
   const ps=ST[si][3],sk=stKey(si),stn=sk.slice(3),se=EDM[sk]||{};
   const S0={lat:ORIGST[si][1],lon:ORIGST[si][2]},SD={lat:ST[si][1],lon:ST[si][2]};
   const Q=[];
-  ps.forEach(i=>{const id=PL[i][3],e=EDM[id]||{},before=quayLinesNow(i);let lines;
-    if(e.linije)lines=e.linije.map(x=>({...x}));else{lines=before.map(x=>({...x}));(e.ukloni||[]).forEach(u=>{lines=lines.filter(x=>lkey(x)!==lkey(u))});(e.dodaj||[]).forEach(a=>{const ri=routeIdx(a.kod);const dd=allDirs().find(y=>y.r===ri&&y.d===a.smjer);lines.push({kod:a.kod,linija:a.linija,smjer:a.smjer,direction_id:a.smjer==='in'?1:0,smjer_naziv:dd?[...dd.h].join(' / '):a.prema,natpis:a.prema})})}
-    Q.push({id,pi:i,lat:PL[i][0],lon:PL[i][1],o:{lat:ORIG[i].lat,lon:ORIG[i].lon},before,lines,deleted:e.status==='obrisano',naziv:PL[i][4]})});
-  Object.values(EDM).filter(e=>e.status==='novo'&&e.stanica_id===stn).forEach(e=>Q.push({id:e.id,isNew:true,lat:e.lat,lon:e.lon,before:[],lines:(e.linije||[]).map(x=>({...x})),naziv:e.naziv||ST[si][0]}));
+  ps.forEach(i=>{const id=PL[i][3],e=EDM[id]||{};const now_=quayLinesNow(i);
+    if(e.status==='novo'){Q.push({id,pi:i,isNew:true,lat:PL[i][0],lon:PL[i][1],before:[],lines:now_.map(x=>({...x})),cur0:normL(now_),naziv:PL[i][4],stNova:e.stanica_nova||null});return}
+    const before=quayLinesOrig(id),lines=now_.map(x=>({...x}));
+    Q.push({id,pi:i,lat:PL[i][0],lon:PL[i][1],o:{lat:ORIG[i].lat,lon:ORIG[i].lon},before,lines,cur0:normL(now_),naziv:PL[i][4],stNova:e.stanica_nova||null})});
+  Object.values(EDM).filter(e=>e.tip==='stajaliste'&&e.status==='obrisano'&&PLID[e.id]==null&&(STRUKT.orig.st[e.id]||e.stanica_id)===stn).forEach(e=>{const b=quayLinesOrig(e.id);
+    Q.push({id:e.id,ghost:true,deleted:true,lat:e.lat,lon:e.lon,o:e.staro?{lat:e.staro.lat,lon:e.staro.lon}:null,before:b,lines:b.map(x=>({...x})),cur0:normL(b),naziv:(e.staro&&e.staro.naziv)||e.naziv||e.id})});
+  Object.values(EDM).filter(e=>e.status==='novo'&&e.tip==='stajaliste'&&e.stanica_id===stn&&PLID[e.id]==null).forEach(e=>Q.push({id:e.id,isNew:true,lat:e.lat,lon:e.lon,before:[],lines:(e.linije||[]).map(x=>({...x})),naziv:e.naziv||ST[si][0]}));
   const nl=el('label','edl','Naziv stanice');const ni=el('input','edi');ni.id='ed-naziv';ni.value=ST[si][0];nl.appendChild(ni);p.appendChild(nl);let prevN=ni.value;ni.oninput=()=>{Q.forEach(q=>{if(q.naziv===prevN){q.naziv=ni.value;const f=document.getElementById('ed-qn-'+Q.indexOf(q));if(f)f.value=ni.value}});prevN=ni.value};
   const sInfo=el('div','edst');p.appendChild(sInfo);
   const drawS=()=>{const mv=Math.round(dist(S0.lat,S0.lon,SD.lat,SD.lon));sInfo.innerHTML=`<span class="edic">${BUS}</span><div><b>Ikona stanice</b><small>${SD.lat.toFixed(6)}, ${SD.lon.toFixed(6)}${mv>=1?` · <b class="mv">pomjerena ${mv} m</b>`:''}</small></div>`;
@@ -450,8 +553,17 @@ function edView(si){setTab('st');selSt=si;clearLines();clearEdPins();
     {const qn=c.querySelector('.qtitle');qn.value=q.naziv||'';qn.disabled=!!q.deleted;qn.oninput=()=>{q.naziv=qn.value;const pn=pins.get(q);pn&&(pn.getElement().querySelector('span').textContent=pinTxt(q))}}
     const acts=el('div','qa');
     if(!q.deleted&&mv>=1){const rb=el('button','chip','↺');rb.title='Vrati položaj';rb.onclick=()=>{q.lat=q.o.lat;q.lon=q.o.lon;pin&&pin.setLngLat([q.lon,q.lat]);draw()};acts.appendChild(rb)}
-    const db=el('button','chip',q.deleted?'Vrati':'Obriši');db.onclick=()=>{if(q.isNew){pin&&pin.remove();pins.delete(q);Q.splice(Q.indexOf(q),1)}else q.deleted=!q.deleted;draw()};acts.appendChild(db);c.appendChild(acts);
+    if(!q.deleted){const mvb=el('button','chip','↪');mvb.title='Premjesti stajalište u drugu stanicu';mvb.onclick=()=>{q.mvOpen=!q.mvOpen;draw()};acts.appendChild(mvb)}
+    const db=el('button','chip',q.deleted?'Vrati':'Obriši');db.onclick=()=>{if(q.isNew&&q.pi==null){pin&&pin.remove();pins.delete(q);Q.splice(Q.indexOf(q),1)}else q.deleted=!q.deleted;draw()};acts.appendChild(db);c.appendChild(acts);
     c.onmouseenter=()=>pin&&pin.getElement().classList.add('hl');c.onmouseleave=()=>pin&&pin.getElement().classList.remove('hl');
+    if(q.stNova!=null||q.stNovaNew){const tg=q.stNovaNew?q.stNovaNew.naziv+' (nova stanica)':(ST.find(x=>x[4]===q.stNova)||[q.stNova])[0];c.appendChild(el('div','hint mv','↪ Premješta se u stanicu: <b>'+esc(tg)+'</b>'))}
+    if(q.mvOpen&&!q.deleted){const w=el('div','lnins open');const si_=el('input','edi');si_.placeholder='U koju stanicu? Upiši naziv…';si_.id='ed-mv-'+n;const res=el('div','lnres');
+      const x=el('button','chip','Odustani');x.onclick=()=>{q.mvOpen=false;draw()};
+      si_.oninput=()=>{res.innerHTML='';const t=si_.value.trim(),qq=norm(t);if(qq.length<2)return;
+        ST.map((z,k)=>k).filter(k=>k!==si&&norm(ST[k][0]).includes(qq)).sort((a,b)=>dist(SD.lat,SD.lon,ST[a][1],ST[a][2])-dist(SD.lat,SD.lon,ST[b][1],ST[b][2])).slice(0,8).forEach(k=>{
+          const it=el('div','lnr',`<b>${esc(ST[k][0])}</b> <small>${Math.round(dist(q.lat,q.lon,ST[k][1],ST[k][2]))} m odavde</small>`);it.onclick=()=>{q.stNova=ST[k][4];q.stNovaNew=null;q.mvOpen=false;draw()};res.appendChild(it)});
+        const nw=el('div','lnr',`➕ <b>Nova stanica „${esc(t)}“</b> <small>na mjestu ovog stajališta</small>`);nw.onclick=()=>{q.stNovaNew={naziv:t};q.stNova=null;q.mvOpen=false;draw()};res.appendChild(nw)};
+      w.append(si_,x,res);c.appendChild(w);setTimeout(()=>si_.focus(),30)}
     if(!q.deleted){const lw=el('div','edlines');
       q.lines.forEach((x,j)=>{const ri=routeIdx(x.kod);const row=el('div','edr2');row.innerHTML=ri>=0?badge(ri):esc(x.linija);
         const ds=allDirs().filter(y=>y.r===ri);const sl=el('select','edsm');sl.id=`ed-sm-${n}-${j}`;sl.title='Smjer linije';sl.innerHTML=ds.map(y=>`<option value="${esc(y.d)}"${y.d===x.smjer?' selected':''}>${y.d==='in'?'B':'A'} · → ${esc([...y.h].join(' / '))}</option>`).join('');
@@ -471,31 +583,42 @@ function edView(si){setTab('st');selSt=si;clearLines();clearEdPins();
   if(stMarkers[si])stMarkers[si].getElement().style.display='none';
   const se_=el('div','edspin',BUS);const sPin=new maplibregl.Marker({element:se_,draggable:true}).setLngLat([SD.lon,SD.lat]).addTo(map);sPin.on('dragend',()=>{const ll=sPin.getLngLat();SD.lat=ll.lat;SD.lon=ll.lng;drawS()});EDPINS.push(sPin);drawS();
   Q.forEach(mkPin);draw();p.append(tl,sv);
-  if(EDM[sk]||Q.some(q=>EDM[q.id])){const dl=el('button','btn','Poništi sve izmjene ove stanice');dl.style.width='100%';dl.style.marginTop='8px';dl.onclick=()=>{if(dl.dataset.k!=='1'){dl.dataset.k='1';dl.textContent='Sigurno? Klikni još jednom';return}delete EDM[sk];Q.forEach(q=>delete EDM[q.id]);edSave();edApply();clearEdPins();drawStations();toast('Izmjene poništene');openStation(si)};p.appendChild(dl)}
+  if(EDM[sk]||Q.some(q=>EDM[q.id])){const dl=el('button','btn','Poništi sve izmjene ove stanice');dl.style.width='100%';dl.style.marginTop='8px';dl.onclick=()=>{if(dl.dataset.k!=='1'){dl.dataset.k='1';dl.textContent='Sigurno? Klikni još jednom';return}delete EDM[sk];Q.forEach(q=>delete EDM[q.id]);saveReload({t:'st',id:ST[si][4],msg:'Izmjene poništene'})};p.appendChild(dl)}
   const ml=el('button','lnk',`Moje izmjene (${edN()}) ›`);ml.style.marginTop='12px';ml.onclick=()=>{clearEdPins();drawStations();edList()};p.appendChild(ml);
   sv.onclick=()=>{const nm=ni.value.trim();const now=new Date();const stamp=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0')+' '+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0');
     const e={tip:'stanica',format:'2',id:stn,stajalista:ps.map(i=>PL[i][3]),stanica:ORIGST[si][0],staro:{naziv:ORIGST[si][0],lat:S0.lat,lon:S0.lon},lat_trenutno:+SD.lat.toFixed(7),lon_trenutno:+SD.lon.toFixed(7)};
     if(dist(S0.lat,S0.lon,SD.lat,SD.lon)>=0.5){e.lat=+SD.lat.toFixed(7);e.lon=+SD.lon.toFixed(7)}if(nm&&nm!==ORIGST[si][0])e.naziv=nm;if(ta.value.trim())e.napomena=ta.value.trim();
-    if(e.lat!=null||e.naziv||e.napomena){e.vrijeme=stamp;EDM[sk]=e}else delete EDM[sk];
+    if(se.status==='novo'){EDM[sk]={...se,naziv:nm||se.naziv,stanica:nm||se.naziv,lat:+SD.lat.toFixed(7),lon:+SD.lon.toFixed(7),napomena:ta.value.trim()||undefined}}
+    else if(e.lat!=null||e.naziv||e.napomena){e.vrijeme=stamp;EDM[sk]=e}else delete EDM[sk];
     const clean=a=>a.map(x=>({kod:x.kod,linija:x.linija,smjer:x.smjer,direction_id:x.smjer==='in'?1:0,smjer_naziv:x.smjer_naziv,natpis:(x.natpis||'').trim()||x.smjer_naziv}));
-    Object.keys(EDM).forEach(k=>{if(EDM[k].status==='novo'&&EDM[k].stanica_id===stn&&!Q.some(q=>q.id===k))delete EDM[k]});
+    Object.keys(EDM).forEach(k=>{if(EDM[k].status==='novo'&&EDM[k].tip==='stajaliste'&&EDM[k].stanica_id===stn&&!Q.some(q=>q.id===k))delete EDM[k]});
+    const newSt={};
     Q.forEach(q=>{const base={tip:'stajaliste',id:q.id,stanica_id:stn,stanica:ORIGST[si][0],lat:+q.lat.toFixed(7),lon:+q.lon.toFixed(7),linije:clean(q.lines),linije_prije:clean(q.before),vrijeme:stamp};
-      const qn=(q.naziv||'').trim();
-      if(q.isNew){EDM[q.id]={...base,status:'novo',naziv:qn||nm||ORIGST[si][0],linije_prije:[]};return}
+      const qn=(q.naziv||'').trim();let tgt=q.stNova;
+      if(q.stNovaNew&&!q.deleted){const nk=q.stNovaNew.naziv;if(!newSt[nk]){const nid='N'+Date.now().toString(36)+Math.floor(Math.random()*1296).toString(36);newSt[nk]=nid;
+        EDM['st:'+nid]={tip:'stanica',status:'novo',format:'2',id:nid,stanica:nk,naziv:nk,lat:+q.lat.toFixed(7),lon:+q.lon.toFixed(7),vrijeme:stamp}}tgt=newSt[nk]}
+      if(q.isNew){if(q.deleted){delete EDM[q.id];return}EDM[q.id]={...base,status:'novo',naziv:qn||nm||ORIGST[si][0],linije_prije:[]};if(tgt)EDM[q.id].stanica_id=tgt;return}
+      if(q.ghost){if(!q.deleted)delete EDM[q.id];return}
       if(qn&&qn!==ORIG[q.pi].naziv)base.naziv=qn;
-      const i=q.pi;base.staro={naziv:ORIG[i].naziv,lat:ORIG[i].lat,lon:ORIG[i].lon};
-      const moved=dist(ORIG[i].lat,ORIG[i].lon,q.lat,q.lon)>=0.5,lch=normL(base.linije)!==normL(base.linije_prije);
-      if(q.deleted)EDM[q.id]={...base,status:'obrisano'};else if(moved||lch||base.naziv)EDM[q.id]={...base,status:'izmijenjeno'};else delete EDM[q.id]});
-    edSave();edApply();clearEdPins();drawStations();toast(SES?'Sačuvano – šaljem u bazu…':'Sačuvano u pregledniku. Za slanje u bazu prijavi se u „Moje izmjene“.');openStation(si)};
+      const ost=STRUKT.orig.st[q.id];if(tgt&&tgt!==ost)base.stanica_nova=tgt;
+      const i=q.pi;base.staro={naziv:ORIG[i].naziv,lat:ORIG[i].lat,lon:ORIG[i].lon,stanica_id:ost};
+      const moved=dist(ORIG[i].lat,ORIG[i].lon,q.lat,q.lon)>=0.5,lch=normL(base.linije)!==normL(base.linije_prije)&&(!!(EDM[q.id]&&EDM[q.id].linije)||normL(base.linije)!==q.cur0);
+      if(!lch&&!(EDM[q.id]&&EDM[q.id].linije)){base.linije=clean(q.before)}
+      if(q.deleted)EDM[q.id]={...base,status:'obrisano'};else if(moved||lch||base.naziv||base.stanica_nova)EDM[q.id]={...base,status:'izmijenjeno'};else delete EDM[q.id]});
+    saveReload({t:'st',id:ST[si][4]})};
   map.flyTo({center:[SD.lon,SD.lat],zoom:18,padding:sheetPad(),duration:600})}
 function edList(){setTab('st');stView='edits';clearEdPins();const v=$('#vst');v.innerHTML='';const p=el('div','pad');v.appendChild(p);
   const bk=el('button','back','‹ Nazad');bk.onclick=()=>stList();p.appendChild(bk);
   p.appendChild(el('h2','',`Moje izmjene (${edN()})`));
   {const bx=el('div','dbbox');bx.id='dbbox';p.appendChild(bx);dbBox(bx)}
+  {const nb=el('button','btn','➕ Nova stanica');nb.id='ed-nova-st';nb.style.width='100%';nb.style.marginBottom='8px';nb.onclick=newStation;p.appendChild(nb)}
   p.appendChild(el('div','hint','Svaka izmjena se čuva u ovom pregledniku i, kad si prijavljen, odmah u tvojoj privatnoj bazi. Rezervna kopija: izvezi fajl.'));
   const L=Object.values(EDM).sort((a,b)=>(b.vrijeme||'').localeCompare(a.vrijeme||''));
   if(!L.length){p.appendChild(el('div','empty','Još nema izmjena. Otvori stanicu i klikni „✎ Uredi“.'));return}
-  const box=el('div','list');L.forEach(e=>{const i=PLID[e.id];const it=el('div','it edit');it.innerHTML=`<div style="flex:1;min-width:0"><div style="font-weight:600">${esc(e.tip==='linija'?(e.naziv||e.naziv_prije):e.stanica)} <small class="hint" style="padding:0">${e.tip==='linija'?'linija':e.tip==='stanica'?'stanica':(e.status==='novo'?'novo stajalište':'stajalište '+esc(e.id))}</small></div><div class="hint" style="padding:0">${edSummary(e).map(esc).join(' · ')}</div><div class="hint" style="padding:0;font-size:12px">${esc(e.vrijeme||'')}</div></div>`;
+  const box=el('div','list');L.forEach(e=>{const i=PLID[e.id];const it=el('div','it edit');it.innerHTML=`<div style="flex:1;min-width:0"><div style="font-weight:600">${esc(e.tip==='linija'?(e.naziv||e.naziv_prije):e.stanica)} <small class="hint" style="padding:0">${e.tip==='linija'?'linija':e.tip==='stanica'?(e.status==='novo'?'nova stanica':'stanica'):(e.status==='novo'?'novo stajalište':'stajalište '+esc(e.id))}</small></div><div class="hint" style="padding:0">${edSummary(e).map(esc).join(' · ')}</div><div class="hint" style="padding:0;font-size:12px">${esc(e.vrijeme||'')}</div></div>`;
+    {const ub=el('button','chip','↺');ub.title='Poništi ovu izmjenu';ub.onclick=ev=>{ev.stopPropagation();if(ub.dataset.k!=='1'){ub.dataset.k='1';ub.textContent='Poništi?';return}
+      const key=Object.keys(EDM).find(k=>EDM[k]===e);if(key)delete EDM[key];if(e.tip==='stanica'&&e.status==='novo')Object.keys(EDM).forEach(k=>{if(EDM[k].stanica_id===e.id&&EDM[k].status==='novo')delete EDM[k]});
+      saveReload({t:'list',msg:'Izmjena poništena'})};it.appendChild(ub)}
     it.onclick=()=>{if(e.tip==='linija'){const r=routeIdx(e.id);if(r>=0)lnEdit(r);return}const q=e.tip==='stanica'?PLID[(e.stajalista||[])[0]]:i;if(q!=null)edView(PL[q][2]);else if(e.stanica_id){const si=ST.findIndex((x,k)=>stKey(k)==='st:'+e.stanica_id);if(si>=0)edView(si)}};box.appendChild(it)});p.appendChild(box);
   const json=()=>JSON.stringify({aplikacija:'BL prevoz',format:'bl-izmjene-stanica/2',verzija_podataka:VERZ,izvezeno:new Date().toISOString(),koordinate:'WGS84 (EPSG:4326), decimalni stepeni',opis_polja:{stanica:'GTFS stops.txt location_type=1 (parent station) / NeTEx StopPlace – lat/lon je položaj ikone stanice',stajaliste:'GTFS stops.txt location_type=0 sa parent_station / NeTEx Quay',status:'novo | izmijenjeno | obrisano','linije[].kod':'GTFS route_id / NeTEx Line','linije[].smjer':'out | in (smjer u podacima)','linije[].direction_id':'GTFS trips.direction_id (0=out, 1=in) / NeTEx DirectionType','linije[].natpis':'GTFS stop_times.stop_headsign / NeTEx DestinationDisplay na ovom stajalištu','linije_prije':'stanje prije izmjene (za poređenje)',linija:'GTFS routes.txt (route_short_name=broj, route_long_name=naziv, route_color=boja) / NeTEx Line','varijante[smjer|varijanta].stajalista':'redoslijed stajališta (id) na trasi – GTFS stop_times.stop_sequence / NeTEx JourneyPattern.pointsInSequence'},izmjene:L},null,1);
   const b1=el('button','btn pri','⬇ Izvezi fajl (.json)');b1.style.width='100%';b1.style.marginTop='12px';
@@ -505,6 +628,13 @@ function edList(){setTab('st');stView='edits';clearEdPins();const v=$('#vst');v.
   const b2=el('button','btn','Kopiraj kao tekst');b2.style.width='100%';b2.style.marginTop='8px';b2.onclick=async()=>{try{await navigator.clipboard.writeText(json());toast('Kopirano – zalijepi u chat')}catch(e){const t=el('textarea','edi');t.rows=8;t.value=json();p.appendChild(t);t.select();toast('Označi tekst i kopiraj ga')}};
   const b3=el('button','btn','Obriši sve izmjene');b3.style.width='100%';b3.style.marginTop='8px';b3.onclick=()=>{if(b3.dataset.k!=='1'){b3.dataset.k='1';b3.textContent='Sigurno? Klikni još jednom (izvezi ih prije!)';return}EDM={};edSave();edApply();drawStations();toast('Sve izmjene obrisane');edList()};
   p.append(b1,b2,b3)}
+function newStation(){toast('Dodirni kartu tačno na mjestu nove stanice',6000);if(innerWidth<900)panel.classList.add('small');
+  pickCb=ll=>{const nm=(prompt('Naziv nove stanice:','')||'').trim();if(!nm){toast('Nova stanica nije dodana');return}
+    const now=new Date(),stamp=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0')+' '+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0');
+    const nid='N'+Date.now().toString(36)+Math.floor(Math.random()*1296).toString(36);const lat=+ll.lat.toFixed(7),lon=+ll.lng.toFixed(7);
+    EDM['st:'+nid]={tip:'stanica',status:'novo',format:'2',id:nid,stanica:nm,naziv:nm,lat,lon,vrijeme:stamp};
+    EDM['NOVO-'+nid+'-1']={tip:'stajaliste',status:'novo',id:'NOVO-'+nid+'-1',stanica_id:nid,stanica:nm,naziv:nm,lat,lon,linije:[],linije_prije:[],vrijeme:stamp};
+    saveReload({t:'ed',id:nid,msg:'Nova stanica dodana – postavi stajališta i linije'})}}
 function goRoute(k){setTab('rt');setTimeout(()=>{const f=document.querySelectorAll('#vrt .field input')[k];f&&f.focus()},60)}
 function stList(){
   stView='home';selSt=null;drawStations();clearLines();
@@ -532,6 +662,7 @@ function searchView(){
   stView='search';selSt=null;drawStations();
   const v=$('#vst');v.innerHTML='';const p=el('div','pad');v.appendChild(p);
   const bk=el('button','back','‹ Nazad');bk.onclick=stList;p.appendChild(bk);
+  {const nb=el('button','lnk','➕ Nova stanica');nb.style.float='right';nb.onclick=newStation;p.appendChild(nb)}
   const s=el('div','search','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><input placeholder="Naziv stanice">');
   p.appendChild(s);const inp=s.querySelector('input');inp.value=q;
   const hint=el('div','hint');p.appendChild(hint);const list=el('div','list');p.appendChild(list);
@@ -560,7 +691,7 @@ function tourDetail(i){const a=ATTR[i];if(tab!=='tu')setTab('tu');const v=$('#vt
   p.appendChild(el('div','tbig',a.ic));p.appendChild(el('h2','',esc(a.n)));p.appendChild(el('p','tdesc',esc(a.d)));
   const [si,sd]=nearestSt(a.lat,a.lon);
   if(si>=0){const c=el('div','card nb');const h=el('div','nbh',`<span class="dot" style="background:${stColor(si)}"></span><b>${esc(ST[si][0])}</b><span>najbliža stanica · ${sd>=1000?(sd/1000).toFixed(1).replace('.',',')+' km':Math.round(sd/10)*10+' m'}</span>`);h.onclick=()=>{setTab('st');openStation(si)};c.appendChild(h);
-    const bs=el('div','badges');bs.style.padding='4px 0 2px';[...stRoutes[si]].sort((x,y)=>x-y).slice(0,8).forEach(r=>bs.insertAdjacentHTML('beforeend',badge(r)));c.appendChild(bs);p.appendChild(c)}
+    const bs=el('div','badges');bs.style.padding='4px 0 2px';[...stRoutes[si]].sort(natR).forEach(r=>bs.insertAdjacentHTML('beforeend',badge(r)));c.appendChild(bs);p.appendChild(c)}
   const pl={type:'pt',lat:a.lat,lon:a.lon,name:a.n};
   const b1=el('button','btn pri','➜ Ruta do ovdje');b1.style.width='100%';b1.style.marginTop='12px';
   b1.onclick=()=>{const go=()=>{RT.to=pl;if(me)RT.from={type:'me'};else if(RT.from&&RT.from.type==='pt'&&RT.from.name===a.n)RT.from=null;RT.res=null;setTab('rt');if(RT.from)auto();else setTimeout(()=>{const f=document.querySelectorAll('#vrt .field input')[0];f&&f.focus()},80)};go()};
@@ -575,7 +706,7 @@ function lnEdit(r,selPat){setTab('ln');clearLines();const v=$('#vln');v.innerHTM
   const kod=R[r][6],old=EDM['ln:'+kod]||{};
   const bk=el('button','back','‹ Odustani');bk.onclick=()=>lineView(r);p.appendChild(bk);
   p.appendChild(el('h2','','Uredi liniju'));
-  p.appendChild(el('div','hint','Promijeni naziv, broj i boju linije, te stanice na trasi: naziv stajališta, redoslijed (↑ ↓), brisanje (✕) i dodavanje (+ između stanica).'));
+  p.appendChild(el('div','hint','Promijeni naziv, broj, boju i pravac linije, te stanice na trasi: naziv stajališta, zamjena drugim stajalištem ili stanicom (⇄), redoslijed (↑ ↓), brisanje (✕) i dodavanje (+ između stanica). Vremena novih stanica se procijene iz susjednih.'));
   const fr=el('div','lnf');
   const bl=el('label','edl','Broj');const bi=el('input','edi');bi.id='ln-broj';bi.value=R[r][8]?R[r][0]:'';bi.placeholder='bez broja';bl.appendChild(bi);
   const cl=el('label','edl','Boja');const cw=el('div','lncw');const ci=el('input','');ci.type='color';ci.id='ln-boja';ci.value=R[r][1];const ch=el('input','edi');ch.id='ln-boja-hex';ch.value=R[r][1];ci.oninput=()=>{ch.value=ci.value;prev()};ch.oninput=()=>{if(/^#[0-9a-fA-F]{6}$/.test(ch.value)){ci.value=ch.value;prev()}};cw.append(ci,ch);cl.appendChild(cw);
@@ -584,7 +715,7 @@ function lnEdit(r,selPat){setTab('ln');clearLines();const v=$('#vln');v.innerHTM
   const pv=el('div','lnpv');p.appendChild(pv);const prev=()=>{const bg=ci.value;pv.innerHTML=`<span class="badge t-${TIPK[tipOf(r)]}" style="background:${bg};color:${fgFor(bg)}">${esc(bi.value||R[r][0])}</span> <small>pregled oznake</small>`};prev();
   // trase (varijante)
   const pats=P.map((x,i)=>i).filter(i=>P[i].r===r);const pk=i=>(P[i].d||'')+'|'+(P[i].v||'');
-  const D={};pats.forEach(i=>{const k=pk(i);if(D[k])return;const o=old.varijante&&old.varijante[k];D[k]={pat:i,ids:o?[...o.stajalista]:P[i].s.map(pi=>PL[pi][3]),before:P[i].s.map(pi=>PL[pi][3])}});
+  const D={};pats.forEach(i=>{const k=pk(i);if(D[k])return;const ids=P[i].s.map(pi=>PL[pi][3]);D[k]={pat:i,ids,open:JSON.stringify(ids),before:[...STRUKT.orig.pats[i]],pravac:P[i].h,pravac0:P[i].h,origH:STRUKT.orig.h[i]}});
   const QN={};const qName=id=>QN[id]!=null?QN[id]:(PLID[id]!=null?PL[PLID[id]][4]:((EDM[id]||{}).naziv||id));
   let cur=selPat!=null&&pats.includes(selPat)?pk(selPat):pk(pats[0]);
   p.appendChild(el('div','eds','Trasa'));
@@ -593,7 +724,9 @@ function lnEdit(r,selPat){setTab('ln');clearLines();const v=$('#vln');v.innerHTM
   const drawV=()=>{vr.innerHTML='';Object.entries(D).forEach(([k,d])=>{const i=d.pat;const ch=JSON.stringify(d.ids)!==JSON.stringify(d.before);
     const b=el('button',k===cur?'on':'',`${(P[i].d==='in'?'B':'A')} · ${esc(fN(i))} → ${esc(lN(i))}${P[i].v&&P[i].v!=='osnovna'?' ('+esc(P[i].v)+')':''}${ch?' •':''}`);b.onclick=()=>{cur=k;drawV();drawL()};vr.appendChild(b)})};
   let insAt=-1;
+  let repAt=-1;
   const drawL=()=>{box.innerHTML='';const d=D[cur];showPat(d.pat,null);
+    {const pl=el('label','edl','Pravac (natpis na autobusu za ovu varijantu)');const pi_=el('input','edi');pi_.id='ln-pravac';pi_.value=d.pravac||'';pi_.oninput=()=>{d.pravac=pi_.value};pl.appendChild(pi_);box.appendChild(pl)}
     const ins=k=>{const w=el('div','lnins');if(insAt!==k){const b=el('button','lnplus','+');b.title='Dodaj stanicu ovdje';b.onclick=()=>{insAt=k;drawL()};w.appendChild(b);return w}
       const si_=el('input','edi');si_.placeholder='Traži stanicu…';si_.id='ln-ins';const res=el('div','lnres');const x=el('button','chip','Odustani');x.onclick=()=>{insAt=-1;drawL()};
       si_.oninput=()=>{res.innerHTML='';const q=norm(si_.value.trim());if(q.length<2)return;
@@ -603,22 +736,32 @@ function lnEdit(r,selPat){setTab('ln');clearLines();const v=$('#vln');v.innerHTM
     const L=el('div','lnlist');L.style.setProperty('--c',ci.value);
     d.ids.forEach((id,k)=>{L.appendChild(ins(k));const row=el('div','lnrow'+(d.before.includes(id)?'':' nw'));
       const nm=el('input','ednat');nm.id='ln-st-'+k;nm.value=qName(id);nm.title='Naziv stajališta (mijenja se svuda gdje se koristi)';nm.oninput=()=>{QN[id]=nm.value};
+      const sw=el('button','chip','⇄');sw.title='Zamijeni drugim stajalištem ili stanicom';sw.onclick=()=>{repAt=repAt===k?-1:k;insAt=-1;drawL()};
       const up=el('button','chip','↑'),dn=el('button','chip','↓'),rm=el('button','chip','✕');up.disabled=k===0;dn.disabled=k===d.ids.length-1;up.title='Gore';dn.title='Dolje';rm.title='Ukloni sa trase';
       up.onclick=()=>{[d.ids[k-1],d.ids[k]]=[d.ids[k],d.ids[k-1]];drawV();drawL()};dn.onclick=()=>{[d.ids[k+1],d.ids[k]]=[d.ids[k],d.ids[k+1]];drawV();drawL()};rm.onclick=()=>{d.ids.splice(k,1);drawV();drawL()};
-      row.append(el('span','lnd'),nm,el('small','',esc(id)),up,dn,rm);L.appendChild(row)});
+      row.append(el('span','lnd'),nm,el('small','',esc(id)),sw,up,dn,rm);L.appendChild(row);
+      if(repAt===k){const w=el('div','lnins open');const cur_=PLID[id]!=null?PL[PLID[id]][2]:-1;const si_=el('input','edi');si_.placeholder='Zamijeni sa… (upiši naziv stanice)';si_.id='ln-rep';const res=el('div','lnres');
+        const x=el('button','chip','Odustani');x.onclick=()=>{repAt=-1;drawL()};
+        const opt=i=>ST[i][3].filter(pi=>PL[pi][3]!==id).forEach(pi=>{const it=el('div','lnr',`<b>${esc(ST[i][0])}</b> <small>${esc(PL[pi][4])} · ${esc(quayDir(pi))} · ${esc(PL[pi][3])}</small>`);it.onclick=()=>{d.ids[k]=PL[pi][3];repAt=-1;drawV();drawL()};res.appendChild(it)});
+        if(cur_>=0){res.appendChild(el('div','hint','Druga stajališta iste stanice:'));opt(cur_)}
+        si_.oninput=()=>{res.innerHTML='';const q=norm(si_.value.trim());if(q.length<2){if(cur_>=0)opt(cur_);return}ST.map((z,i)=>i).filter(i=>norm(ST[i][0]).includes(q)).slice(0,8).forEach(opt)};
+        w.append(si_,x,res);L.appendChild(w);setTimeout(()=>si_.focus(),30)}});
     L.appendChild(ins(d.ids.length));
     const gone=d.before.filter(id=>!d.ids.includes(id));if(gone.length)L.appendChild(el('div','hint','Uklonjeno: '+gone.map(id=>esc(qName(id))).join(', ')));
     if(JSON.stringify(d.ids)!==JSON.stringify(d.before)){const rb=el('button','chip','↺ Vrati ovu trasu');rb.onclick=()=>{d.ids=[...d.before];drawV();drawL()};L.appendChild(rb)}
     box.appendChild(L)};
   drawV();drawL();
   const sv=el('button','btn pri','Sačuvaj izmjene linije');sv.style.width='100%';sv.style.marginTop='12px';p.appendChild(sv);
-  if(old.tip){const dl=el('button','btn','Poništi izmjene ove linije');dl.style.width='100%';dl.style.marginTop='8px';dl.onclick=()=>{if(dl.dataset.k!=='1'){dl.dataset.k='1';dl.textContent='Sigurno? Klikni još jednom';return}delete EDM['ln:'+kod];edSave();const r0=R0[r];R[r][0]=r0[0];R[r][1]=r0[1];R[r][2]=r0[2];toast('Izmjene linije poništene');lineView(r)};p.appendChild(dl)}
+  if(old.tip){const dl=el('button','btn','Poništi izmjene ove linije');dl.style.width='100%';dl.style.marginTop='8px';dl.onclick=()=>{if(dl.dataset.k!=='1'){dl.dataset.k='1';dl.textContent='Sigurno? Klikni još jednom';return}delete EDM['ln:'+kod];saveReload({t:'ln',kod,msg:'Izmjene linije poništene'})};p.appendChild(dl)}
   sv.onclick=()=>{const now=new Date();const stamp=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0')+' '+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0');
     const e={tip:'linija',id:kod,naziv_prije:R0[r][2],broj_prije:R[r][8]?R0[r][0]:null,boja_prije:R0[r][1],vrijeme:stamp};
     const nn=ni.value.trim().replace(/\s+/g,' ');if(nn&&nn!==R0[r][2])e.naziv=nn;
     if(R[r][8]&&bi.value.trim()&&bi.value.trim()!==R0[r][0])e.broj=bi.value.trim();if(!R[r][8]&&bi.value.trim())e.broj=bi.value.trim();
     if(ci.value.toLowerCase()!==String(R0[r][1]).toLowerCase())e.boja=ci.value.toLowerCase();
-    const vv={};Object.entries(D).forEach(([k,d])=>{if(JSON.stringify(d.ids)!==JSON.stringify(d.before)){const [dd,vn]=k.split('|');vv[k]={smjer:dd,direction_id:dd==='in'?1:0,varijanta:vn,stajalista:d.ids,stajalista_prije:d.before}}});
+    const vv={};Object.entries(D).forEach(([k,d])=>{const ov=old.varijante&&old.varijante[k];const pr=(d.pravac||'').trim();
+      const se_=(JSON.stringify(d.ids)!==d.open||!!ov)&&JSON.stringify(d.ids)!==JSON.stringify(d.before);
+      const pe=!!pr&&pr!==d.origH&&(pr!==d.pravac0||!!(ov&&ov.pravac));
+      if(se_||pe){const [dd,vn]=k.split('|');vv[k]={smjer:dd,direction_id:dd==='in'?1:0,varijanta:vn,stajalista:se_?d.ids:d.before,stajalista_prije:d.before};if(pe)vv[k].pravac=pr}});
     if(Object.keys(vv).length)e.varijante=vv;
     if(e.naziv||e.broj||e.boja||e.varijante)EDM['ln:'+kod]=e;else delete EDM['ln:'+kod];
     Object.entries(QN).forEach(([id,nm])=>{nm=nm.trim();const i=PLID[id];if(!nm)return;
@@ -626,7 +769,7 @@ function lnEdit(r,selPat){setTab('ln');clearLines();const v=$('#vln');v.innerHTM
       if(nm===PL[i][4])return;const ex=EDM[id];
       if(ex&&ex.tip==='stajaliste'){ex.naziv=nm;ex.vrijeme=stamp;if(nm===ORIG[i].naziv)delete ex.naziv}
       else if(nm!==ORIG[i].naziv)EDM[id]={tip:'stajaliste',status:'izmijenjeno',id,stanica_id:id.split('-')[0],stanica:ORIGST[PL[i][2]][0],lat:PL[i][0],lon:PL[i][1],staro:{naziv:ORIG[i].naziv,lat:ORIG[i].lat,lon:ORIG[i].lon},naziv:nm,vrijeme:stamp}});
-    const r0=R0[r];R[r][0]=r0[0];R[r][1]=r0[1];R[r][2]=r0[2];lnOverlay();edSave();edApply();toast(SES?'Sačuvano – šaljem u bazu…':'Sačuvano u pregledniku. Za slanje u bazu prijavi se u „Moje izmjene“.');lineView(r)};
+    const r0=R0[r];R[r][0]=r0[0];R[r][1]=r0[1];R[r][2]=r0[2];saveReload({t:'ln',kod})};
 }
 let LNCAT='Gradske',LNQ='';
 function linesView(){const v=$('#vln');v.innerHTML='';const p=el('div','pad');v.appendChild(p);clearLines();
@@ -677,7 +820,7 @@ function openStation(si){
   const v=$('#vst');v.innerHTML='';const p=el('div','pad');v.appendChild(p);
   const bk=el('button','back','‹ Nazad');bk.onclick=()=>stView==='search'?searchView():stList();p.appendChild(bk);addRecent(si);
   const hh=el('div','sec',`<h2>${esc(ST[si][0])}</h2>`);const stb=el('button','star',isFav(si)?'★':'☆');stb.title='Omiljena stanica';stb.onclick=()=>{const on=toggleFav(si);stb.textContent=on?'★':'☆';toast(on?'Dodano u omiljene':'Uklonjeno iz omiljenih',1400)};hh.appendChild(stb);const edb=el('button','edbtn','✎ Uredi');edb.title='Uredi stanicu (položaj, naziv, linije)';edb.onclick=()=>edView(si);hh.appendChild(edb);p.appendChild(hh);
-  const bs=el('div','badges');[...stRoutes[si]].sort((a,b)=>a-b).forEach(r=>bs.insertAdjacentHTML('beforeend',badge(r)));p.appendChild(bs);
+  const bs=el('div','badges');[...stRoutes[si]].sort(natR).forEach(r=>bs.insertAdjacentHTML('beforeend',badge(r)));p.appendChild(bs);
   if(me)p.appendChild(el('div','hint',Math.round(dist(me.lat,me.lon,ST[si][1],ST[si][2]))+' m od tebe'));
   const btns=el('div','btns');const b1=el('button','btn pri','Ruta do ovdje');const b2=el('button','btn','Ruta odavde');btns.append(b1,b2);p.appendChild(btns);
   b1.onclick=()=>{const go=()=>{RT.from={type:'me'};RT.to={type:'st',si};setTab('rt');plan()};me?go():locate(go,false)};
@@ -687,7 +830,7 @@ function openStation(si){
     c.querySelector('.hd').onclick=()=>showPat(pi,null);p.appendChild(c)});
   const wd=new Date().getDay(),nm=nowM(),deps=stationDeps(si,wd);
   const next=deps.filter(d=>d.time>=nm-0.5).slice(0,8);
-  const onlyInfo=[...stRoutes[si]].every(r=>R[r][3]);if(onlyInfo){p.appendChild(el('div','note','Za ovu liniju nema stalnog reda vožnje, pa je planer ne koristi.'));if(innerWidth<900)panel.classList.remove('small');return}
+  const onlyInfo=stRoutes[si].size>0&&[...stRoutes[si]].every(r=>R[r][3]);if(onlyInfo){p.appendChild(el('div','note','Za ovu liniju nema stalnog reda vožnje, pa je planer ne koristi.'));if(innerWidth<900)panel.classList.remove('small');return}
   p.appendChild(el('h3','','Sljedeći polasci'));
   if(!next.length)p.appendChild(el('div','empty','Danas više nema polazaka sa ove stanice.'));
   next.forEach(d=>{const r=el('div','dep');const mins=Math.round(d.time-nm);
@@ -703,7 +846,17 @@ function openStation(si){
   if(innerWidth<900)panel.classList.remove('small');
 }
 let curPat=null;
-function showPat(pi,k){const p=P[pi],c=R[p.r][1];curPat=[pi,k];if(p.wp&&!p.road)roadify(pi).then(ok=>{if(ok&&curPat&&curPat[0]===pi)showPat(pi,k)});
+const SEGQ=new Map();
+function segify(pi){const p=P[pi];if(!p||!p.seg||p.segOK)return Promise.resolve(false);if(SEGQ.has(pi))return SEGQ.get(pi);
+  const segs=[...p.seg].sort((a,b)=>b[0]-a[0]);
+  const pr=(async()=>{let any=false;for(const [a,b] of segs){const pts=p.s.slice(a,b+1).map(x=>PL[x]);if(pts.length<2)continue;const key='seg:'+pts.map(x=>x[0].toFixed(5)+','+x[1].toFixed(5)).join(';');
+      let co=null;try{const c=localStorage.getItem(key);if(c)co=JSON.parse(c)}catch(e){}
+      if(!co){try{const j=await fetch(`https://routing.openstreetmap.de/routed-car/route/v1/driving/${pts.map(x=>x[1]+','+x[0]).join(';')}?overview=full&geometries=geojson`).then(r=>r.json());
+        const rt=j&&j.routes&&j.routes[0];if(!rt)continue;co=rt.geometry.coordinates.map(c=>[+c[1].toFixed(5),+c[0].toFixed(5)]);try{localStorage.setItem(key,JSON.stringify(co))}catch(e){}}catch(e){continue}}
+      const i0=p.pi[a],i1=p.pi[b];if(i0==null||i1==null||i1<i0)continue;p.p=p.p.slice(0,i0).concat(co,p.p.slice(i1+1));any=true}
+    if(any)p.pi=projIdx(p.p,p.s.map(x=>[PL[x][0],PL[x][1]]));p.segOK=true;return any})();
+  SEGQ.set(pi,pr);return pr}
+function showPat(pi,k){const p=P[pi],c=R[p.r][1];curPat=[pi,k];if(p.seg&&!p.segOK)segify(pi).then(ok=>{if(ok&&curPat&&curPat[0]===pi)showPat(pi,k)});if(p.wp&&!p.road)roadify(pi).then(ok=>{if(ok&&curPat&&curPat[0]===pi)showPat(pi,k)});
   SRC.pat.features=[{type:'Feature',properties:{c,hi:false,sch:!!p.sch},geometry:{type:'LineString',coordinates:p.p.map(LL)}}];
   if(k!=null&&!p.sch)SRC.pat.features.push({type:'Feature',properties:{c,hi:true},geometry:{type:'LineString',coordinates:p.p.slice(p.pi[k]).map(LL)}});
   setData();fitPts(k!=null?p.p.slice(p.pi[k]):p.p)}
@@ -1070,6 +1223,12 @@ function drawStreet(r){clearJourney();const pr=PROF[RT.res.mode];
   mk(RT.res.b,`<div class="arrtag"><small>Dolazak</small>${fmt(RT.res.t0+r.min)}</div>`,'Planirani dolazak '+fmt(RT.res.t0+r.min));fitPts(r.coords);drawStations()}
 /* ---------- start ---------- */
 map.on('load',drawStations);drawStations();stList();
+STRUKT.touched.forEach(pi=>segify(pi));
+{let ro=null;try{ro=JSON.parse(sessionStorage.getItem('bl_reopen')||'null');sessionStorage.removeItem('bl_reopen')}catch(e){}
+  if(ro){setTimeout(()=>{if(ro.t==='st'){const si=ST.findIndex(x=>x[4]===ro.id);if(si>=0)openStation(si)}else if(ro.t==='ed'){const si=ST.findIndex(x=>x[4]===ro.id);if(si>=0)edView(si)}
+    else if(ro.t==='ln'){const r=routeIdx(ro.kod);if(r>=0){setTab('ln');lineView(r)}}else if(ro.t==='list')edList();
+    const pend=dbPending().length;toast(ro.msg||(pend?'Sačuvano u pregledniku – šalje se u bazu čim bude veze/prijave':'Sačuvano u bazi ✓'),3500)},350)}
+  else if(STRUKT.rep.greske.length)setTimeout(()=>toast('Neke izmjene se ne mogu primijeniti: '+STRUKT.rep.greske.slice(0,3).join('; '),8000),1200)}
 setTimeout(()=>{if(window.__DBINFO)toast('Podaci: '+window.__DBINFO,3000)},600);window.__app={plan,RT,openStation,csa,ST,planStreet};
 </script>
 <div id="login"><style>
